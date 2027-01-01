@@ -77,6 +77,9 @@ class ChannelSchedule internal constructor(val channel: Channel, private val fee
     /** False until the first slots have been dealt. */
     val isReady: Boolean get() = feed == null || slots.isNotEmpty()
 
+    /** True when the schedule hasn't been dealt far enough to cover [now] (e.g. after waking from long standby). */
+    fun needsMore(now: Long): Boolean = feed != null && feed.time <= now
+
     /** Deals slots up to [until] and forgets ones that ended before [keepFrom]. Call off the main thread. */
     @Synchronized
     fun ensure(until: Long, keepFrom: Long = Long.MIN_VALUE) {
@@ -172,6 +175,7 @@ object Scheduler {
     /** Deals one channel's slots in order. Everything it needs to carry on later is kept between calls. */
     internal class Feed(private val channel: Channel, private val lineup: Lineup, private val fillers: List<Media>, private val tz: TimeZone) {
         /** Where the next slot starts. */
+        @Volatile
         var time: Long = lineup.anchor
             private set
         private val next: (Long) -> Slot by lazy {
@@ -226,8 +230,9 @@ object Scheduler {
         if (align <= 0) return end
         val over = Math.floorMod(end, align)
         if (over == 0L) return end
-        // Overrunning a boundary by under a minute: start right away rather than idle for 14 minutes.
-        if (over < MIN) return end
+        // Overrunning a boundary slightly starts right away rather than idling nearly a whole slot.
+        val grace = minOf(2 * MIN, align / 5)
+        if (over <= grace) return end
         return end - over + align
     }
 
@@ -364,31 +369,47 @@ object Scheduler {
         )
         val fill = Fill(fillers, channel, lineup.fillGaps, seed)
         val gradient = lineup.gradient.takeIf { it.enabled }
+        val slotMs = lineup.slotMinutes * MIN
+        var lastEntryKey = Long.MIN_VALUE
 
         return deal@{ t ->
             val offset = tz.getOffset(t)
             val loc = t + offset
             val dayStart = loc - Math.floorMod(loc, DAY)
             val block = (Math.floorMod(loc, DAY) / HALF).toInt().coerceIn(0, 47)
-            val grid = when (dayOfWeek(t, tz)) {
-                6 -> grids[1]
-                0 -> grids[2]
-                else -> grids[0]
+            val dow = dayOfWeek(t, tz)
+            fun gridFor(d: Int) = when (d) { 6 -> grids[1]; 0 -> grids[2]; else -> grids[0] }
+            val grid = gridFor(dow)
+            var e = grid[block]
+            var entryDayStart = dayStart
+            var entryKey = entryDayStart + e.start * HALF
+            // If we finished the previous entry early (back-to-back or tight alignment), move on to the next grid entry
+            // rather than repeating the show that just aired.
+            if (entryKey == lastEntryKey) {
+                val nextBlock = e.start + e.len
+                if (nextBlock < 48) {
+                    e = grid[nextBlock]
+                } else {
+                    entryDayStart = dayStart + DAY
+                    e = gridFor((dow + 1) % 7)[0]
+                }
+                entryKey = entryDayStart + e.start * HALF
             }
-            val e = grid[block]
-            val entryStart = dayStart + e.start * HALF - offset
-            var end = dayStart + (e.start + e.len) * HALF - offset
-            if (end <= t) end = t + HALF
+            lastEntryKey = entryKey
+            val entryStart = entryDayStart + e.start * HALF - offset
+            val rawEndLocal = entryDayStart + (e.start + e.len) * HALF
+            var end = rawEndLocal - tz.getOffset(rawEndLocal - offset)
+            if (end <= t) end = t + e.len * HALF
             val limit = limitRank(gradient, t, tz)
 
-            if (e.show < 0 && movieDeck != null && t - entryStart < 5 * MIN) {
+            if (e.show < 0 && movieDeck != null && (slotMs == 0L || t - entryStart < 5 * MIN)) {
                 // Movie slot: tonight's theme if one fits.
-                val theme = if (localHour(t, tz) >= 19) themes[dayOfWeek(t, tz)] else null
+                val theme = if (localHour(t, tz) >= 19) themes[dow] else null
                 val pick = theme?.let { th -> movieDeck.next { ok(it, limit) && th.matches(it) } } ?: movieDeck.next { ok(it, limit) }
                 if (pick != null) {
                     val main = Airing(pick, t)
-                    val slotEnd = nextStart(main.end, HALF)
-                    val label = theme?.takeIf { it.matches(pick) }?.name ?: if (dayOfWeek(t, tz) in listOf(0, 6) && localHour(t, tz) < 18) "Weekend Matinee" else "Movie of the Night"
+                    val slotEnd = nextStart(main.end, slotMs)
+                    val label = theme?.takeIf { it.matches(pick) }?.name ?: if (dow in listOf(0, 6) && localHour(t, tz) < 18) "Weekend Matinee" else "Movie of the Night"
                     return@deal Slot(main, fill.into(main.end, slotEnd) { limitRank(gradient, it, tz) }, slotEnd, label)
                 }
             }
@@ -396,18 +417,19 @@ object Scheduler {
             val showIdx = if (e.show >= 0) e.show else Math.floorMod(block + (loc / DAY).toInt(), shows.size)
             val progs = ArrayList<Airing>()
             var ft = t
+            val maxBlockEnd = if (slotMs == 0L) t + e.len * HALF else end
             // The scheduled show first; if none of its episodes suit this hour (rating gradient), the next show that does.
             for (k in shows.indices) {
                 val deck = decks[(showIdx + k) % shows.size]
                 while (true) {
                     val ep = deck.next { ok(it, limit) } ?: break
-                    if (progs.isNotEmpty() && ft + ep.durationMs > end + MIN) {
+                    if (progs.isNotEmpty() && ft + ep.durationMs > maxBlockEnd + MIN) {
                         deck.unread(ep)
                         break
                     }
                     progs += Airing(ep, ft)
                     ft += ep.durationMs
-                    if (ft >= end - 30_000) break
+                    if (ft >= maxBlockEnd - 30_000) break
                 }
                 if (progs.isNotEmpty()) break
             }
@@ -415,7 +437,13 @@ object Scheduler {
                 // Nothing in this show suits this time of day under the rating gradient.
                 return@deal Slot(Airing(offAir(end - t), t), emptyList(), end)
             }
-            val slotEnd = if (ft > end) nextStart(ft, HALF) else end
+            // Respect slotMinutes: back-to-back leaves zero gap; aligned slots snap to slotMs instead of padding up to 30+ min.
+            val slotEnd = when {
+                slotMs <= 0L -> ft
+                ft > end -> nextStart(ft, slotMs)
+                end - ft > slotMs -> nextStart(ft, slotMs)
+                else -> end
+            }
             val extras = fill.into(ft, slotEnd) { limitRank(gradient, it, tz) }
             Slot(progs.first(), progs.drop(1) + extras, slotEnd, programs = progs.size)
         }
@@ -461,13 +489,18 @@ object Scheduler {
                 deck = ArrayList(shuffled)
                 return
             }
-            // Push anything that aired in the last stretch to the back half of the new cycle.
+            // Push anything that aired in the last stretch into the back half of the new cycle in O(n).
             val recentSet = recent.toHashSet()
             val (justAired, fresh) = shuffled.partition { it.id in recentSet }
-            deck = ArrayList(fresh)
-            for (m in justAired) {
-                val from = deck.size / 2
-                deck.add(from + rng.nextInt(deck.size - from + 1), m)
+            val split = fresh.size / 2
+            val back = ArrayList<Media>(fresh.size - split + justAired.size).apply {
+                addAll(fresh.subList(split, fresh.size))
+                addAll(justAired)
+                shuffle(rng)
+            }
+            deck = ArrayList<Media>(shuffled.size).apply {
+                addAll(fresh.subList(0, split))
+                addAll(back)
             }
         }
     }
@@ -497,8 +530,17 @@ object Scheduler {
 
         fun next(limit: Int?, prefer: ((Media) -> Boolean)? = null): Media? = when (mode) {
             PlayOrder.IN_ORDER -> {
-                val m = all[cursor % all.size]
-                if (ok(m, limit)) { cursor++; m } else null
+                var picked: Media? = null
+                for (step in 0 until all.size) {
+                    val i = (cursor + step) % all.size
+                    val m = all[i]
+                    if (ok(m, limit)) {
+                        cursor = (i + 1) % all.size
+                        picked = m
+                        break
+                    }
+                }
+                picked
             }
             PlayOrder.SHUFFLE -> {
                 prefer?.let { p -> deck.next { ok(it, limit) && p(it) } } ?: deck.next { ok(it, limit) }
@@ -563,7 +605,7 @@ object Scheduler {
         fun nextFitting(maxMs: Long, limit: Int?): Media? {
             for (attempt in 0 until all.size * 2) {
                 if (bag.isEmpty()) bag = ArrayList(all.shuffled(rng))
-                val candidate = bag.removeAt(0)
+                val candidate = bag.removeAt(bag.lastIndex)
                 if (candidate.durationMs <= maxMs && ok(candidate, limit)) return candidate
             }
             return null

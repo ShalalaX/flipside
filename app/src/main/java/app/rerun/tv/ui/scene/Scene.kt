@@ -13,6 +13,7 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.util.LruCache
 import app.rerun.tv.playback.Pulse
 import kotlin.math.PI
 import kotlin.math.sin
@@ -44,7 +45,7 @@ internal abstract class Scene {
 /** Ready-made soft shapes, tinted as they're stamped. */
 internal object Glow {
     private val add = PorterDuffXfermode(PorterDuff.Mode.ADD)
-    private val filters = HashMap<Int, PorterDuffColorFilter>()
+    private val filters = LruCache<Int, PorterDuffColorFilter>(64)
     private val box = RectF()
 
     /** A round light that fades to nothing. */
@@ -62,7 +63,8 @@ internal object Glow {
     private val light = Paint(Paint.FILTER_BITMAP_FLAG).apply { xfermode = add }
     private val plain = Paint(Paint.FILTER_BITMAP_FLAG)
 
-    private fun tint(color: Int) = filters.getOrPut(color) { PorterDuffColorFilter(color, PorterDuff.Mode.MULTIPLY) }
+    private fun tint(color: Int): PorterDuffColorFilter =
+        filters.get(color) ?: PorterDuffColorFilter(color, PorterDuff.Mode.MULTIPLY).also { filters.put(color, it) }
 
     /** Adds light of [color] around a point: brighter where lights overlap, as real ones are. */
     fun soft(c: Canvas, x: Float, y: Float, r: Float, color: Int, alpha: Float, rx: Float = r) = stamp(c, soft, light, x, y, rx, r, color, alpha)
@@ -88,7 +90,7 @@ internal class Sprite(size: Int, paint: (Canvas, Paint) -> Unit) {
         c.scale(size / 100f, size / 100f)
         paint(c, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE })
     }
-    private val filters = HashMap<Int, PorterDuffColorFilter>()
+    private val filters = LruCache<Int, PorterDuffColorFilter>(32)
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val box = RectF()
 
@@ -96,7 +98,7 @@ internal class Sprite(size: Int, paint: (Canvas, Paint) -> Unit) {
         val a = (alpha * 255).toInt()
         if (a <= 1) return
         paint.alpha = a.coerceAtMost(255)
-        paint.colorFilter = filters.getOrPut(color) { PorterDuffColorFilter(color, PorterDuff.Mode.MULTIPLY) }
+        paint.colorFilter = filters.get(color) ?: PorterDuffColorFilter(color, PorterDuff.Mode.MULTIPLY).also { filters.put(color, it) }
         c.save()
         c.translate(x, y)
         c.rotate(turn)

@@ -159,7 +159,11 @@ private fun BoxScope.AlbumCard(song: Media, channel: Channel, onColors: (IntArra
 /** Three colors that stand for a cover: its most vivid, then two that differ from it, brightened enough to glow. */
 internal fun coverColors(art: Bitmap): IntArray {
     val small = Bitmap.createScaledBitmap(art, 20, 20, true)
-    val px = IntArray(400).also { small.getPixels(it, 0, 20, 0, 0, 20, 20) }
+    val px = try {
+        IntArray(400).also { small.getPixels(it, 0, 20, 0, 0, 20, 20) }
+    } finally {
+        if (small !== art && !small.isRecycled) small.recycle()
+    }
     class Hue(val h: Float, val s: Float, val v: Float)
     val hues = px.map { c -> FloatArray(3).let { android.graphics.Color.colorToHSV(c, it); Hue(it[0], it[1], it[2]) } }.sortedByDescending { it.s * (0.3f + it.v) }
     fun apart(a: Hue, b: Hue) = kotlin.math.abs(a.h - b.h).let { minOf(it, 360 - it) }

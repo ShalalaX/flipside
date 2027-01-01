@@ -29,7 +29,7 @@ To check that your download is the file published here, put `Flipside.apk` and `
 
 </details>
 
-To update, install the new version over the old one. Your sign-in and channels are kept.
+To update, open **Settings > Check for updates**. Flipside checks this page's latest release, downloads it and hands it to Android's installer (the first time, Android asks you to let Flipside install apps). You can also install the new version over the old one by hand. Your sign-in and channels are kept.
 
 ## Set it up
 
@@ -67,8 +67,9 @@ No server handy? **Try the demo channels** plays public-domain films and shows f
 
 ## Your sign-in and your data
 
-- Flipside talks to your Jellyfin server, and to the Internet Archive if you add the demo channels. There is no other server and no tracking.
-- Your password isn't saved. The sign-in your server gives the app is kept on the TV, encrypted with the TV's own key store.
+- Flipside talks to your Jellyfin server, to the Internet Archive if you add the demo channels, and to GitHub only when you choose **Check for updates**. There is no other server and no tracking.
+- Updates are only downloaded over HTTPS from GitHub, and checked against the SHA-256 GitHub publishes for the file before they're installed.
+- Your password isn't saved. The sign-in your server gives the app is kept on the TV, encrypted with the TV's own key store. The parental PIN is stored only as a salted hash.
 - Watching doesn't change anything on your server. You can turn on **Tell Jellyfin what's playing** in a lineup's settings if you want it to.
 - If you use an unencrypted address over the internet, the app warns you before you sign in.
 

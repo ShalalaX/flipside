@@ -26,6 +26,7 @@ import app.rerun.tv.playback.Pulse
 import app.rerun.tv.playback.Tuner
 import app.rerun.tv.schedule.Holiday
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withContext
 
 private fun create(id: SceneId, tuner: Tuner, holiday: Holiday?): Scene? = when (id) {
@@ -52,8 +53,17 @@ fun SceneView(id: SceneId, tuner: Tuner, holiday: Holiday?, compact: Boolean, co
     }
     var backdrop by remember(scene) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(scene) {
-        backdrop = withContext(Dispatchers.Default) {
-            Bitmap.createBitmap(W.toInt(), H.toInt(), Bitmap.Config.ARGB_8888).also { scene.paintBackdrop(Canvas(it)); it.prepareToDraw() }
+        var created: Bitmap? = null
+        try {
+            withContext(Dispatchers.Default) {
+                created = Bitmap.createBitmap(W.toInt(), H.toInt(), Bitmap.Config.ARGB_8888)
+                    .also { scene.paintBackdrop(Canvas(it)); it.prepareToDraw() }
+            }
+            backdrop = created
+            awaitCancellation()
+        } finally {
+            backdrop = null
+            created?.let { if (!it.isRecycled) it.recycle() }
         }
     }
     LaunchedEffect(scene, cover) { if (cover != null && scene is AlbumScene) scene.colors = cover }
@@ -78,7 +88,7 @@ fun SceneView(id: SceneId, tuner: Tuner, holiday: Holiday?, compact: Boolean, co
     Spacer(
         modifier.fillMaxSize().background(Color.Black).drawBehind {
             val ns = frame.longValue
-            val bitmap = backdrop ?: return@drawBehind
+            val bitmap = backdrop?.takeIf { !it.isRecycled } ?: return@drawBehind
             if (ns == 0L) return@drawBehind
             drawIntoCanvas { canvas ->
                 val c = canvas.nativeCanvas

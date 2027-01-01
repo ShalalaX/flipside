@@ -44,9 +44,11 @@ class Spectrum(sampleRate: Int, private val onFrame: (bands: FloatArray, level: 
     private val cosT = FloatArray(SIZE / 2) { cos(2 * PI * it / SIZE).toFloat() }
     private val sinT = FloatArray(SIZE / 2) { -sin(2 * PI * it / SIZE).toFloat() }
     private val edges = IntArray(BANDS + 1).also { e ->
+        val maxBin = SIZE / 2 - 1
         val hz = sampleRate.toDouble() / SIZE
-        for (i in 0..BANDS) e[i] = (40.0 * (12_000.0 / 40).pow(i.toDouble() / BANDS) / hz).toInt().coerceIn(1, SIZE / 2 - 1)
-        for (i in 1..BANDS) if (e[i] <= e[i - 1]) e[i] = e[i - 1] + 1
+        val topHz = minOf(12_000.0, sampleRate * 0.45)
+        for (i in 0..BANDS) e[i] = (40.0 * (topHz / 40.0).pow(i.toDouble() / BANDS) / hz).toInt().coerceIn(1, maxBin)
+        for (i in 1..BANDS) if (e[i] <= e[i - 1]) e[i] = (e[i - 1] + 1).coerceAtMost(maxBin)
     }
     private val peaks = FloatArray(BANDS) { -60f }
     private val bands = FloatArray(BANDS)
@@ -171,20 +173,21 @@ class Ears {
         val heard = audibleUs + ((nowNs - audibleAt) / 1000).coerceIn(0, 60_000)
         var i = n - 1
         val oldest = max(0, n - KEEP + 8)
-        while (i >= oldest && times[i % KEEP] > heard) i--
-        val fresh = i >= oldest && heard - times[i % KEEP] < 300_000
+        while (i >= oldest && times[Math.floorMod(i, KEEP)] > heard) i--
+        val slot = if (i >= oldest) Math.floorMod(i, KEEP) else -1
+        val fresh = slot >= 0 && heard - times[slot] < 300_000
         val drop = 1f - 0.02f.pow(dt) // falls most of the way in a second
         val rise = 1f - 1e-7f.pow(dt)
         for (b in out.bands.indices) {
-            val want = if (fresh) frames[i % KEEP][b] else 0f
+            val want = if (fresh) frames[slot][b] else 0f
             out.bands[b] += (want - out.bands[b]) * if (want > out.bands[b]) rise else drop * 2.2f.coerceAtMost(1f / max(drop, 0.01f))
         }
-        val level = if (fresh) levels[i % KEEP] else 0f
+        val level = if (fresh) levels[slot] else 0f
         out.level += (level - out.level) * if (level > out.level) rise else drop
         out.bass = (out.bands[0] + out.bands[1] + out.bands[2] + out.bands[3]) / 4
         out.kick *= 0.015f.pow(dt)
         if (fresh) {
-            val beats = beatCounts[i % KEEP]
+            val beats = beatCounts[slot]
             if (beats > out.beats) out.kick = 1f
             out.beats = beats
         }
@@ -248,7 +251,7 @@ class Ears {
         private fun hear(buffer: ByteBuffer, atUs: Long) {
             if (rate <= 0 || channels <= 0) return
             val s = spectrum ?: Spectrum(rate) { bands, level, beat ->
-                val at = count % KEEP
+                val at = Math.floorMod(count, KEEP)
                 System.arraycopy(bands, 0, frames[at], 0, bands.size)
                 levels[at] = level
                 if (beat) beatsHeard++

@@ -94,6 +94,8 @@ data class TunerState(
     val retryAt: Long = 0,
     /** The server itself isn't answering: we're checking every few seconds and will pick up by ourselves. */
     val waitingForServer: Boolean = false,
+    /** Bumped whenever ExoPlayer updates its active tracks, so the audio/subtitle panel stays in sync. */
+    val tracksVersion: Int = 0,
 )
 
 data class TrackOption(val label: String, val group: Tracks.Group?, val index: Int, val selected: Boolean)
@@ -222,7 +224,7 @@ class Tuner(
         .setTrackSelector(trackSelector)
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(BUFFER_MS, BUFFER_MS, 1_000, 2_000)
+                .setBufferDurationsMs(MIN_BUFFER_MS, MAX_BUFFER_MS, 1_000, 2_000)
                 .setTargetBufferBytes(bufferBytes)
                 .build(),
         )
@@ -243,10 +245,13 @@ class Tuner(
     private var schedules: List<ChannelSchedule> = emptyList()
     private var current: Airing? = null
     private var transcoding = false
+    /** Remembers that the current airing needed server transcoding so reconnects don't loop back to direct play. */
+    private var transcodeKey: String? = null
     private var playSession = ""
     private var endedKey: String? = null
     private var failedKey: String? = null
     private val failCounts = HashMap<String, Int>()
+    private val earlyEndCounts = HashMap<String, Int>()
     private var tickJob: Job? = null
     private var suspended = false
 
@@ -261,6 +266,8 @@ class Tuner(
     // Watchdog bookkeeping.
     private var startedAt = 0L
     private var bufferingSince = 0L
+    private var lastPosMs = -1L
+    private var lastProgressAt = 0L
     private var lastCatchUpAt = 0L
     private var lastReportAt = 0L
     private var hiccupAt = 0L
@@ -313,8 +320,24 @@ class Tuner(
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED) {
+                val a = current
+                if (a != null && !a.media.isSong) {
+                    val dur = a.media.durationMs
+                    val pos = player.currentPosition
+                    val live = liveOffset(a)
+                    // A clean TCP FIN / proxy cutoff mid-episode also fires STATE_ENDED: reconnect
+                    // once or twice before accepting that the file is genuinely shorter than listed.
+                    if (dur > 60_000L && pos < dur - EARLY_END_MARGIN_MS && live < dur - EARLY_END_MARGIN_MS) {
+                        val n = (earlyEndCounts[a.key] ?: 0) + 1
+                        earlyEndCounts[a.key] = n
+                        if (n <= 2) {
+                            lostServer(a, "the stream ended early")
+                            return
+                        }
+                    }
+                }
                 // The file ran shorter than its listed runtime: sit in the intermission until the next slot.
-                endedKey = current?.key
+                endedKey = a?.key
                 evaluate()
             }
         }
@@ -358,6 +381,7 @@ class Tuner(
                 }
             }
             if (options.subtitleMode == SubtitleMode.FOREIGN) applyForeignSubtitles(tracks)
+            _state.update { it.copy(tracksVersion = it.tracksVersion + 1) }
         }
     }
 
@@ -407,7 +431,10 @@ class Tuner(
         leave()
         stopWaiting()
         current = null
+        transcodeKey = null
+        endedKey = null
         failedKey = null
+        earlyEndCounts.clear()
         evaluate(force = true)
     }
 
@@ -448,8 +475,10 @@ class Tuner(
         leave()
         stopWaiting()
         current = null
+        transcodeKey = null
         endedKey = null
         failedKey = null
+        earlyEndCounts.clear()
         evaluate(force = true)
         startTicking()
     }
@@ -485,7 +514,9 @@ class Tuner(
         mixFire()
         if (_state.value.channelIndex >= 0) {
             _state.update { it.copy(videoReady = false, tuneCount = it.tuneCount + 1, detail = "Tuning…", waitingForServer = false) }
+            endedKey = null
             failedKey = null
+            earlyEndCounts.clear()
             evaluate(force = true)
             startTicking()
         }
@@ -523,6 +554,8 @@ class Tuner(
             leave()
             player.stop()
             current = null
+            lastPosMs = -1L
+            lastProgressAt = 0L
         }
     }
 
@@ -562,6 +595,17 @@ class Tuner(
             return
         }
         val slot = sched.slotAt(now)
+        if (slot == null && sched.needsMore(now)) {
+            // The TV woke up after the pre-dealt schedule ran out: deal more before saying off the air.
+            if (force) player.stop()
+            stopWaiting()
+            stopPlayback()
+            if (_state.value.phase != Phase.LOADING || force) {
+                needSchedule(schedules.indexOf(sched))
+                _state.update { it.copy(phase = Phase.LOADING, slot = null, airing = null, stream = null, detail = "Getting this channel ready…") }
+            }
+            return
+        }
         if (slot == null || slot.media.isPlaceholder) {
             stopWaiting()
             stopPlayback()
@@ -584,15 +628,19 @@ class Tuner(
                 if (now >= _state.value.retryAt) {
                     // Time for another try.
                     failedKey = null
-                    play(airing, transcode = false, detail = "Trying again…")
+                    play(airing, transcode = transcodeKey == airing.key, detail = "Trying again…")
                     _state.update { it.copy(slot = slot) }
                 } else if (_state.value.phase != Phase.TROUBLE || _state.value.slot !== slot) {
                     _state.update { it.copy(phase = Phase.TROUBLE, slot = slot, airing = airing) }
                 }
             }
             force || current?.key != airing.key -> {
-                failCounts.clear()
-                play(airing, transcode = false)
+                if (current?.key != airing.key) {
+                    failCounts.clear()
+                    earlyEndCounts.clear()
+                }
+                if (transcodeKey != airing.key) transcodeKey = null
+                play(airing, transcode = transcodeKey == airing.key)
                 _state.update { it.copy(slot = slot) }
             }
             _state.value.slot !== slot -> _state.update { it.copy(slot = slot) }
@@ -611,7 +659,12 @@ class Tuner(
         when (player.playbackState) {
             Player.STATE_IDLE -> return player.playerError == null
             Player.STATE_ENDED -> {
-                val next = songAfter(sched, song) ?: return false
+                val next = songAfter(sched, song)
+                if (next == null) {
+                    if (sched.needsMore(System.currentTimeMillis())) needSchedule(schedules.indexOf(sched))
+                    endedKey = null
+                    return false
+                }
                 play(next, transcode = false, from = 0L)
                 _state.update { it.copy(slot = sched.slotAt(next.start)) }
                 return true
@@ -649,8 +702,12 @@ class Tuner(
         queued = null
         current = next
         transcoding = false
+        transcodeKey = null
+        endedKey = null
         songsSkipped = 0
         startedAt = System.currentTimeMillis()
+        lastPosMs = -1L
+        lastProgressAt = 0L
         playSession = UUID.randomUUID().toString().replace("-", "")
         player.volume = volumeFor(next.media)
         _state.update { it.copy(airing = next, slot = scheduleFor(it.channelIndex)?.slotAt(next.start) ?: it.slot, phase = Phase.PLAYING, stream = resolver.directKind(next.media), videoReady = true, detail = null) }
@@ -716,8 +773,27 @@ class Tuner(
             }
             Player.STATE_READY -> {
                 bufferingSince = 0L
-                if (_state.value.detail != null && _state.value.videoReady) setDetail(null)
+                val pos = player.currentPosition
+                if (pos >= 0 && pos != lastPosMs) {
+                    lastPosMs = pos
+                    lastProgressAt = now
+                } else if (lastProgressAt == 0L) {
+                    lastPosMs = pos
+                    lastProgressAt = now
+                }
+                val frozen = now - lastProgressAt
                 if (player.isPlaying) {
+                    if (frozen > FROZEN_MS) {
+                        // Hardware decoder / HLS renderer wedged while reporting STATE_READY.
+                        lastProgressAt = now
+                        if (!transcoding && !_state.value.videoReady && !a.media.isSong && resolver.canTranscode(a.media)) {
+                            play(a, transcode = true, detail = CONVERTING)
+                        } else {
+                            lostServer(a, "playback froze for ${frozen / 1000} s")
+                        }
+                        return
+                    }
+                    if (_state.value.detail != null && _state.value.videoReady) setDetail(null)
                     if (drops > 0 && now - startedAt > 60_000) drops = 0
                     if (hiccupAt > 0 && now - lastHiccup > 10_000) {
                         ConnectionLog.add("Recovered in ${((lastHiccup - hiccupAt) / 1000).coerceAtLeast(1)} s without interrupting the picture")
@@ -728,9 +804,13 @@ class Tuner(
                     if (!a.media.isSong) catchUp(a, force = false)
                     if (options.reportActivity && now - lastReportAt > 10_000) {
                         lastReportAt = now
-                        val position = player.currentPosition
-                        resolver.client(a.media)?.let { c -> farewells.launch { c.reportProgress(a.media.id, position, playSession, transcoding) } }
+                        resolver.client(a.media)?.let { c -> farewells.launch { c.reportProgress(a.media.id, pos, playSession, transcoding) } }
                     }
+                } else if (frozen > SUPPRESSED_STALL_MS) {
+                    // Stuck in STATE_READY with playWhenReady=true but !isPlaying (e.g. stuck audio-focus suppression or surface wedge).
+                    lastProgressAt = now
+                    lostServer(a, "playback stalled")
+                    return
                 }
             }
             Player.STATE_IDLE -> {
@@ -803,7 +883,9 @@ class Tuner(
         Http.dropConnections()
         bufferingSince = 0L
         _state.update { it.copy(detail = "Reconnecting…") }
-        while (networkBack.tryReceive().isSuccess) Unit
+        while (networkBack.tryReceive().isSuccess) {
+            // Drain stale network notifications before waiting.
+        }
         waitJob?.cancel()
         waitJob = scope.launch {
             delay(if (drops <= 1) 0L else minOf(8_000L, 1_000L * (1 shl (drops - 2))))
@@ -898,9 +980,11 @@ class Tuner(
     private fun play(airing: Airing, transcode: Boolean, detail: String = "Connecting…", from: Long? = null) {
         val m = airing.media
         val same = current?.key == airing.key
-        // Switching a program to a transcode, or leaving one, ends whatever the server was doing for us.
-        if (!same || transcoding != transcode) leave()
-        if (!same || playSession.isEmpty()) playSession = UUID.randomUUID().toString().replace("-", "")
+        // Switching programs, switching modes, or restarting a transcode always ends the old server session cleanly.
+        if (!same || transcoding != transcode || transcode) leave()
+        if (!same || transcode || playSession.isEmpty()) playSession = UUID.randomUUID().toString().replace("-", "")
+        if (transcode) transcodeKey = airing.key
+        if (!same) endedKey = null
         val source = sourceFor(airing, transcode)
         if (source == null) {
             enterTrouble(airing, "There's no way to play this item.")
@@ -912,7 +996,9 @@ class Tuner(
         transcoding = transcode
         startedAt = System.currentTimeMillis()
         bufferingSince = 0L
-        val offset = from ?: liveOffset(airing)
+        lastPosMs = -1L
+        lastProgressAt = 0L
+        val offset = (from ?: liveOffset(airing)).coerceAtMost((m.durationMs - 1_000L).coerceAtLeast(0L))
         player.volume = volumeFor(m)
         player.setMediaSource(source, offset)
         player.prepare()
@@ -993,10 +1079,14 @@ class Tuner(
 
     private companion object {
         const val CONVERTING = "Your server is converting this for the TV…"
-        const val BUFFER_MS = 50_000
+        const val MIN_BUFFER_MS = 30_000
+        const val MAX_BUFFER_MS = 50_000
 
-        /** How long a stream may buffer before it's reconnected. */
+        /** How long a stream may buffer or freeze before it's reconnected. */
         const val STALL_MS = 20_000L
-        const val TRANSCODE_STALL_MS = 45_000L
+        const val TRANSCODE_STALL_MS = 50_000L
+        const val FROZEN_MS = 12_000L
+        const val SUPPRESSED_STALL_MS = 8_000L
+        const val EARLY_END_MARGIN_MS = 20_000L
     }
 }

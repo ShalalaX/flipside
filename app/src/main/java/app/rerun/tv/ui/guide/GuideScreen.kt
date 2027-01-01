@@ -179,7 +179,7 @@ fun GuideScreen(vm: AppViewModel, lineupId: String) {
         val obs = LifecycleEventObserver { _, e ->
             when (e) {
                 Lifecycle.Event.ON_STOP -> session.tuner.suspend()
-                Lifecycle.Event.ON_START -> session.tuner.resume()
+                Lifecycle.Event.ON_START -> session.onResume()
                 else -> {}
             }
         }
@@ -261,7 +261,7 @@ private fun GuideContent(vm: AppViewModel, session: GuideSession) {
     val findFr = remember { FocusRequester() }
 
     val rows = remember(channels, session.favorites, session.category) { session.visibleRows() }
-    LaunchedEffect(session.category) { if (selRow !in rows) selRow = rows.first() }
+    LaunchedEffect(session.category) { if (selRow !in rows) rows.firstOrNull()?.let { selRow = it } }
     // Channels can be added while you browse: stay on the same one, not the same row.
     val listed = remember { arrayOf(channels) }
     LaunchedEffect(channels) {
@@ -417,7 +417,7 @@ private fun GuideContent(vm: AppViewModel, session: GuideSession) {
                     if (ev.nativeKeyEvent.repeatCount == 0) rail = true
                     return true
                 }
-                val prev = schedules[selRow].before(cur) ?: return true
+                val prev = schedules.getOrNull(selRow)?.before(cur) ?: return true
                 cursor = maxOf(prev.start, nowMs)
                 adjustWindow()
             }
@@ -539,7 +539,7 @@ private fun GuideContent(vm: AppViewModel, session: GuideSession) {
                 ) {
                     GuideGrid(
                         session, rows, selRow, focusedSlot(), gridFocused, ts.channelIndex,
-                        windowStart, now, fmt, scale,
+                        windowStart, gridNow, fmt, scale,
                     )
                 }
             }
@@ -691,15 +691,15 @@ private fun VideoArea(
         when (ts.phase) {
             Phase.LISTINGS -> ScaledStage { ListingsChannel(session.schedules, session.dealt, gridNow, clock, fmt, session.callsign) }
             Phase.INTERMISSION -> if (channel != null && ts.slot != null) {
-                ScaledStage { Intermission(channel, ts.slot, schedule, clock.value, fmt) }
+                ScaledStage { Intermission(channel, ts.slot, schedule, clock, fmt) }
             }
-            Phase.TROUBLE -> ScaledStage { TroubleCard(channel, ts.slot, ts.trouble, if (ts.waitingForServer) null else ts.retryAt, clock.value) }
+            Phase.TROUBLE -> ScaledStage { TroubleCard(channel, ts.slot, ts.trouble, if (ts.waitingForServer) null else ts.retryAt, clock) }
             Phase.OFF_AIR -> ScaledStage { OffAirCard(ts.slot?.end?.let { "Programming resumes at ${fmt.time(it)}." }) }
             else -> {}
         }
         // While a channel starts: a calm card that says what's coming and what the player is doing.
         val waiting = (ts.phase == Phase.PLAYING || ts.phase == Phase.LOADING) && !ts.videoReady
-        if (waiting) ScaledStage { TuningCard(channel, ts.slot, ts.airing, ts.detail, ts.stream, clock.value) }
+        if (waiting) ScaledStage { TuningCard(channel, ts.slot, ts.airing, ts.detail, ts.stream, clock) }
         // Mid-program hiccups get a small note instead of covering the picture.
         val note = ts.detail
         if (!waiting && ts.phase == Phase.PLAYING && note != null) {
@@ -964,7 +964,7 @@ private fun GuideGrid(
     gridFocused: Boolean,
     tunedIndex: Int,
     windowStart: Long,
-    now: Long,
+    gridNow: State<Long>,
     fmt: TimeFmt,
     scale: Float,
 ) {
@@ -991,12 +991,7 @@ private fun GuideGrid(
                 Modifier.width(chanW).fillMaxHeight().background(p.panelHi, RoundedCornerShape(p.corner)).padding(horizontal = 10.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                val today = floor30(now) / 86_400_000L == windowStart / 86_400_000L
-                T(
-                    if (session.category != Category.ALL) session.category.label else if (today) "Today"
-                    else java.text.SimpleDateFormat("EEE", java.util.Locale.getDefault()).format(java.util.Date(windowStart)),
-                    13f, color = p.accent, weight = FontWeight.Bold,
-                )
+                DayBadge(session.category, windowStart, gridNow)
             }
             Spacer(Modifier.width(4.dp))
             Box(
@@ -1021,17 +1016,37 @@ private fun GuideGrid(
                         sched, selected = i == selRow, gridFocused = gridFocused,
                         focused = if (i == selRow) focused else null, tuned = i == tunedIndex,
                         favorite = session.isFavorite(i), dealt = if (sched.isReady) sched.slots.size else -1,
-                        measurer = measurer, windowStart = windowStart, windowEnd = windowEnd, now = now,
+                        measurer = measurer, windowStart = windowStart, windowEnd = windowEnd, gridNow = gridNow,
                         chanW = chanW, rowH = rowH, timeline = timeline,
                         allDay = if (sched.channel.isFireplace) session.fireChannel?.let { "With ${it.name}" } ?: "Crackling logs, all day" else "What's on every channel",
                     )
                 }
             }
-            if (now in windowStart until windowEnd && timelinePx > 0) {
-                val x = chanW + 4.dp + timeline * ((now - windowStart).toFloat() / WINDOW_MS)
-                Box(Modifier.offset(x = x).width(2.dp).fillMaxHeight().background(p.accent.copy(alpha = 0.85f)))
-            }
+            NowLine(gridNow, windowStart, windowEnd, chanW, timeline, timelinePx, p.accent)
         }
+    }
+}
+
+@Composable
+private fun DayBadge(category: Category, windowStart: Long, gridNow: State<Long>) {
+    val p = LocalPalette.current
+    val now = gridNow.value
+    val tz = java.util.TimeZone.getDefault()
+    val today = Math.floorDiv(now + tz.getOffset(now), 86_400_000L) ==
+        Math.floorDiv(windowStart + tz.getOffset(windowStart), 86_400_000L)
+    T(
+        if (category != Category.ALL) category.label else if (today) "Today"
+        else java.text.SimpleDateFormat("EEE", java.util.Locale.getDefault()).format(java.util.Date(windowStart)),
+        13f, color = p.accent, weight = FontWeight.Bold,
+    )
+}
+
+@Composable
+private fun NowLine(gridNow: State<Long>, windowStart: Long, windowEnd: Long, chanW: Dp, timeline: Dp, timelinePx: Int, color: Color) {
+    val now = gridNow.value
+    if (now in windowStart until windowEnd && timelinePx > 0) {
+        val x = chanW + 4.dp + timeline * ((now - windowStart).toFloat() / WINDOW_MS)
+        Box(Modifier.offset(x = x).width(2.dp).fillMaxHeight().background(color.copy(alpha = 0.85f)))
     }
 }
 
@@ -1047,7 +1062,7 @@ private fun GuideRow(
     measurer: TextMeasurer,
     windowStart: Long,
     windowEnd: Long,
-    now: Long,
+    gridNow: State<Long>,
     chanW: Dp,
     rowH: Dp,
     timeline: Dp,
@@ -1076,7 +1091,7 @@ private fun GuideRow(
             }
         }
         Spacer(Modifier.width(4.dp))
-        Timeline(sched, dealt, selected && gridFocused, focused?.start, tuned, windowStart, windowEnd, now, measurer, allDay, Modifier.width(timeline).fillMaxHeight())
+        Timeline(sched, dealt, selected && gridFocused, focused?.start, tuned, windowStart, windowEnd, gridNow, measurer, allDay, Modifier.width(timeline).fillMaxHeight())
     }
 }
 
@@ -1096,7 +1111,7 @@ private fun Timeline(
     tuned: Boolean,
     windowStart: Long,
     windowEnd: Long,
-    now: Long,
+    gridNow: State<Long>,
     measurer: TextMeasurer,
     allDay: String,
     modifier: Modifier,
@@ -1141,6 +1156,7 @@ private fun Timeline(
     val whole = sched.isAllDay || dealt < 0
     Spacer(
         modifier.onSizeChanged { widthPx = it.width }.drawBehind {
+            val now = gridNow.value
             val radius = CornerRadius((p.corner * 0.6f).toPx())
             val pad = 8.dp.toPx()
             val bar = 3.dp.toPx()
@@ -1273,8 +1289,8 @@ private fun StreamOptionsPanel(session: GuideSession, ts: TunerState, panelFr: F
     val p = LocalPalette.current
     val tuner = session.tuner
     var version by remember { mutableIntStateOf(0) }
-    val audio = remember(version, ts.airing?.key, ts.videoReady) { tuner.audioOptions() }
-    val subs = remember(version, ts.airing?.key, ts.videoReady) { tuner.subtitleOptions() }
+    val audio = remember(version, ts.airing?.key, ts.videoReady, ts.tracksVersion) { tuner.audioOptions() }
+    val subs = remember(version, ts.airing?.key, ts.videoReady, ts.tracksVersion) { tuner.subtitleOptions() }
     val total = audio.size + subs.size + 1
     var focusedIndex by remember { mutableIntStateOf(0) }
 

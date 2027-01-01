@@ -144,9 +144,12 @@ private fun ListingsClock(clock: State<Long>, fmt: TimeFmt) = T(fmt.time(clock.v
 
 /** Between programs: an "up next" card with a countdown. */
 @Composable
-fun Intermission(channel: Channel, slot: Slot, schedule: ChannelSchedule?, now: Long, fmt: TimeFmt) {
+fun Intermission(channel: Channel, slot: Slot, schedule: ChannelSchedule?, clock: State<Long>, fmt: TimeFmt) {
     val p = LocalPalette.current
-    val next = schedule?.after(slot)
+    val now = clock.value
+    val inSlot = slot.fillers.firstOrNull { it.start > now }
+    val nextMedia = inSlot?.media ?: schedule?.after(slot)?.media
+    val nextAt = inSlot?.start ?: slot.end
     Box(
         Modifier
             .fillMaxSize()
@@ -160,9 +163,9 @@ fun Intermission(channel: Channel, slot: Slot, schedule: ChannelSchedule?, now: 
         Column(Modifier.align(Alignment.CenterStart).padding(start = 56.dp, end = 56.dp)) {
             T("Up next", 22f, color = p.accent, weight = FontWeight.Bold, caps = true)
             Spacer(Modifier.height(8.dp))
-            T(next?.media?.headline ?: "More in a moment", 54f, weight = FontWeight.Black, maxLines = 2)
-            if (next != null) {
-                val sub = next.media.subline
+            T(nextMedia?.headline ?: "More in a moment", 54f, weight = FontWeight.Black, maxLines = 2)
+            if (nextMedia != null) {
+                val sub = nextMedia.subline
                 if (sub.isNotBlank()) T(sub, 22f, color = p.dim, modifier = Modifier.padding(top = 6.dp))
             }
             Spacer(Modifier.height(26.dp))
@@ -172,10 +175,10 @@ fun Intermission(channel: Channel, slot: Slot, schedule: ChannelSchedule?, now: 
                         .background(p.accent, RoundedCornerShape(p.corner))
                         .padding(horizontal = 18.dp, vertical = 8.dp),
                 ) {
-                    T("Starts in ${TimeFmt.countdown(slot.end - now)}", 24f, color = p.focusText, weight = FontWeight.Bold)
+                    T("Starts in ${TimeFmt.countdown(nextAt - now)}", 24f, color = p.focusText, weight = FontWeight.Bold)
                 }
                 Spacer(Modifier.width(18.dp))
-                T("at ${fmt.time(slot.end)}", 24f, color = p.dim)
+                T("at ${fmt.time(nextAt)}", 24f, color = p.dim)
             }
         }
         T("Stay tuned", 18f, Modifier.align(Alignment.BottomEnd).padding(end = 56.dp, bottom = 40.dp), color = p.dim, caps = true)
@@ -201,8 +204,9 @@ fun WorkingBar(modifier: Modifier = Modifier) {
  * player is doing. Replaces the old static.
  */
 @Composable
-fun TuningCard(channel: Channel?, slot: Slot?, airing: Airing?, detail: String?, stream: StreamKind?, now: Long) {
+fun TuningCard(channel: Channel?, slot: Slot?, airing: Airing?, detail: String?, stream: StreamKind?, clock: State<Long>) {
     val p = LocalPalette.current
+    val now = clock.value
     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(p.panelHi, p.bg)))) {
         Column(Modifier.align(Alignment.CenterStart).padding(horizontal = 64.dp)) {
             if (channel != null) {
@@ -255,8 +259,9 @@ fun TuningCard(channel: Channel?, slot: Slot?, airing: Airing?, detail: String?,
 
 /** When a program won't play: why, and when it'll try again. With no [retryAt], we're waiting for the server itself. */
 @Composable
-fun TroubleCard(channel: Channel?, slot: Slot?, reason: String?, retryAt: Long?, now: Long) {
+fun TroubleCard(channel: Channel?, slot: Slot?, reason: String?, retryAt: Long?, clock: State<Long>) {
     val p = LocalPalette.current
+    val now = clock.value
     Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(p.panelHi, p.bg)))) {
         Column(Modifier.align(Alignment.CenterStart).padding(horizontal = 64.dp).width(760.dp)) {
             if (channel != null) {

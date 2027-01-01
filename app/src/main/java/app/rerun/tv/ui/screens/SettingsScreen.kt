@@ -39,9 +39,14 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.rerun.tv.data.AgeLevel
+import app.rerun.tv.data.AppUpdate
 import app.rerun.tv.data.DemoLibrary
+import app.rerun.tv.data.InstallResult
+import app.rerun.tv.data.Secrets
 import app.rerun.tv.data.ServerKind
 import app.rerun.tv.data.ThemeId
+import app.rerun.tv.data.UpdateCheck
+import app.rerun.tv.data.Updater
 import app.rerun.tv.playback.ConnectionLog
 import app.rerun.tv.ui.AppViewModel
 import app.rerun.tv.ui.Btn
@@ -61,16 +66,32 @@ import kotlinx.coroutines.launch
 
 private enum class PinMode { SET, VERIFY }
 
+private sealed interface UpdateUi {
+    data object Idle : UpdateUi
+    data object Checking : UpdateUi
+    data object UpToDate : UpdateUi
+    data class Available(val update: AppUpdate) : UpdateUi
+    data class Downloading(val update: AppUpdate, val percent: Int) : UpdateUi
+    data class Ready(val update: AppUpdate, val file: java.io.File) : UpdateUi
+    data class Error(val message: String) : UpdateUi
+}
+
+private fun formatSizeMb(bytes: Long): String =
+    if (bytes <= 0L) "" else "%.1f MB".format(bytes / (1024.0 * 1024.0))
+
 private fun onOff(b: Boolean) = if (b) "On" else "Off"
 
 @Composable
 fun SettingsScreen(vm: AppViewModel) {
     val p = LocalPalette.current
     val s = vm.settings
+    val ctx = LocalContext.current
+    val version = remember { Updater.currentVersion(ctx) }
     val scope = rememberCoroutineScope()
     var pinMode by remember { mutableStateOf<PinMode?>(null) }
     var pending by remember { mutableStateOf<(() -> Unit)?>(null) }
     var confirmRemove by remember { mutableStateOf<String?>(null) }
+    var updateUi by remember { mutableStateOf<UpdateUi>(UpdateUi.Idle) }
     val firstFr = remember { FocusRequester() }
     val logFr = remember { FocusRequester() }
     val ageFr = remember { FocusRequester() }
@@ -95,8 +116,18 @@ fun SettingsScreen(vm: AppViewModel) {
 
     /** Five free tries, then longer and longer waits: guessing all 10,000 PINs would take months. */
     fun checkPin(pin: String) {
-        if (pin == s.pin) {
-            if (s.pinMisses > 0) vm.updateSettings { it.copy(pinMisses = 0, pinLockedUntil = 0) }
+        val stored = s.pin
+        if (stored != null && Secrets.verifyPin(pin, stored)) {
+            val needsHash = !Secrets.isHashedPin(stored)
+            if (s.pinMisses > 0 || needsHash) {
+                vm.updateSettings {
+                    it.copy(
+                        pin = if (needsHash) Secrets.hashPin(pin) else it.pin,
+                        pinMisses = 0,
+                        pinLockedUntil = 0,
+                    )
+                }
+            }
             pending?.invoke()
             return
         }
@@ -120,8 +151,6 @@ fun SettingsScreen(vm: AppViewModel) {
         Column(Modifier.width(250.dp)) {
             T("Settings", 30f, weight = FontWeight.Black)
             Spacer(Modifier.height(8.dp))
-            val ctx = LocalContext.current
-            val version = remember { runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "" }
             T("Flipside $version", 14f, color = p.dim)
             Spacer(Modifier.height(10.dp))
             T(
@@ -212,7 +241,8 @@ fun SettingsScreen(vm: AppViewModel) {
                 OptionRow(server.name, if (confirmRemove == server.id) "Press again to remove" else "Remove", hint = hint) {
                     if (confirmRemove == server.id) {
                         confirmRemove = null
-                        vm.removeServer(server.id)
+                        returnTo = firstFr
+                        guarded { vm.removeServer(server.id) }
                     } else {
                         confirmRemove = server.id
                     }
@@ -237,13 +267,81 @@ fun SettingsScreen(vm: AppViewModel) {
                     vm.showToast("Demo lineup added")
                 }
             }
+
+            SectionHeader("Updates")
+            fun installUpdate(u: AppUpdate, file: java.io.File) {
+                when (Updater.install(ctx, file)) {
+                    InstallResult.LAUNCHED -> vm.showToast("Opening installer for Flipside ${u.version}…")
+                    InstallResult.NEEDS_PERMISSION -> vm.showToast("Allow \"Install unknown apps\" for Flipside, then press Install again")
+                    InstallResult.FAILED -> updateUi = UpdateUi.Error("Couldn't open Android's package installer.")
+                }
+            }
+            fun startDownload(u: AppUpdate) {
+                scope.launch {
+                    updateUi = UpdateUi.Downloading(u, -1)
+                    try {
+                        val file = Updater.download(ctx, u) { done, total ->
+                            val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else -1
+                            updateUi = UpdateUi.Downloading(u, pct)
+                        }
+                        updateUi = UpdateUi.Ready(u, file)
+                        installUpdate(u, file)
+                    } catch (e: Exception) {
+                        val msg = e.message ?: "Download failed."
+                        updateUi = UpdateUi.Error(msg)
+                        vm.showToast(msg)
+                    }
+                }
+            }
+            val (updateValue, updateHint) = when (val st = updateUi) {
+                UpdateUi.Idle -> "Check now" to "Installed: v$version · pulls directly from GitHub (${Updater.REPO})"
+                UpdateUi.Checking -> "Checking…" to "Checking GitHub for the latest release…"
+                UpdateUi.UpToDate -> "Up to date" to "You're running the latest version (v$version). Press OK to check again."
+                is UpdateUi.Available -> {
+                    val size = formatSizeMb(st.update.sizeBytes)
+                    val details = listOf(size, st.update.notes).filter { it.isNotBlank() }.joinToString(" · ")
+                    "Download v${st.update.version}" to details.ifBlank { "${st.update.title} is available on GitHub." }
+                }
+                is UpdateUi.Downloading -> {
+                    val pct = if (st.percent >= 0) " ${st.percent}%" else ""
+                    "Downloading…$pct" to "Downloading ${st.update.apkName} from GitHub…"
+                }
+                is UpdateUi.Ready -> "Install v${st.update.version}" to "Downloaded and verified. Press OK to install."
+                is UpdateUi.Error -> "Try again" to st.message
+            }
+            OptionRow("Check for updates", updateValue, hint = updateHint) {
+                when (val st = updateUi) {
+                    UpdateUi.Checking, is UpdateUi.Downloading -> Unit
+                    is UpdateUi.Available -> startDownload(st.update)
+                    is UpdateUi.Ready -> if (st.file.exists()) installUpdate(st.update, st.file) else startDownload(st.update)
+                    UpdateUi.Idle, UpdateUi.UpToDate, is UpdateUi.Error -> scope.launch {
+                        updateUi = UpdateUi.Checking
+                        try {
+                            when (val res = Updater.check(version)) {
+                                is UpdateCheck.Available -> {
+                                    updateUi = UpdateUi.Available(res.update)
+                                    vm.showToast("Update available: Flipside ${res.update.version}")
+                                }
+                                is UpdateCheck.UpToDate -> {
+                                    updateUi = UpdateUi.UpToDate
+                                    vm.showToast("Flipside $version is up to date")
+                                }
+                            }
+                        } catch (e: Exception) {
+                            val msg = e.message ?: "Couldn't reach GitHub."
+                            updateUi = UpdateUi.Error(msg)
+                            vm.showToast(msg)
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(30.dp))
         }
     }
 
     when (pinMode) {
         PinMode.SET -> PinPad("Choose a PIN", "Four digits. There's no way to recover it, so pick one you'll remember.", onCancel = { pinMode = null }) { pin ->
-            vm.updateSettings { it.copy(pin = pin) }
+            vm.updateSettings { it.copy(pin = Secrets.hashPin(pin), pinMisses = 0, pinLockedUntil = 0) }
             vm.showToast("PIN set")
             pinMode = null
         }

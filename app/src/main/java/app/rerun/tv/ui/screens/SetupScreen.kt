@@ -33,6 +33,7 @@ import app.rerun.tv.data.AuthResult
 import app.rerun.tv.data.DiscoveredServer
 import app.rerun.tv.data.JellyfinClient
 import app.rerun.tv.data.JellyfinDiscovery
+import app.rerun.tv.data.JellyfinException
 import app.rerun.tv.data.PublicInfo
 import app.rerun.tv.data.QuickConnectCode
 import app.rerun.tv.ui.AppViewModel
@@ -259,18 +260,35 @@ private fun QuickStep(
     val fr = remember { FocusRequester() }
     LaunchedEffect(s.code.secret) {
         val client = JellyfinClient(s.url, deviceId)
-        while (true) {
+        val deadline = System.currentTimeMillis() + 10 * 60_000L
+        var failures = 0
+        while (System.currentTimeMillis() < deadline) {
             delay(3000)
-            val ok = runCatching { client.quickConnectAuthorized(s.code.secret) }.getOrDefault(false)
+            val ok = try {
+                client.quickConnectAuthorized(s.code.secret).also { failures = 0 }
+            } catch (e: JellyfinException) {
+                if (e.code == 404 || e.code == 401 || ++failures >= 10) {
+                    onError(if (e.code == 404) "That Quick Connect code expired. Go back to request a new one." else e.message ?: "Quick Connect failed.")
+                    return@LaunchedEffect
+                }
+                false
+            } catch (_: Exception) {
+                if (++failures >= 10) {
+                    onError("Lost contact with the server. Try again.")
+                    return@LaunchedEffect
+                }
+                false
+            }
             if (ok) {
                 try {
                     onApproved(client.authenticateWithQuickConnect(s.code.secret))
                 } catch (e: Exception) {
                     onError(e.message ?: "Quick Connect sign-in failed.")
                 }
-                break
+                return@LaunchedEffect
             }
         }
+        onError("That Quick Connect code expired. Go back to request a new one.")
     }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         Spacer(Modifier.height(10.dp))

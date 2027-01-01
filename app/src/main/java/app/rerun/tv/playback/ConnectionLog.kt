@@ -33,12 +33,15 @@ object ConnectionLog {
 
     fun add(text: String) {
         val now = System.currentTimeMillis()
-        val lines = synchronized(entries) {
+        synchronized(entries) {
             entries.addLast(Entry(now, text))
             while (entries.size > KEEP) entries.removeFirst()
-            entries.map { "${it.at} ${it.text}" }
         }
-        io.launch { runCatching { file?.writeText(lines.joinToString("\n")) } }
+        // Snapshot inside the single-threaded IO dispatcher so open()'s initial load always runs first.
+        io.launch {
+            val lines = synchronized(entries) { entries.map { "${it.at} ${it.text}" } }
+            runCatching { file?.writeText(lines.joinToString("\n")) }
+        }
     }
 
     fun all(): List<Entry> = synchronized(entries) { entries.toList().asReversed() }

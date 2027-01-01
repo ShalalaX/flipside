@@ -49,8 +49,9 @@ data class AuthResult(val token: String, val userId: String, val userName: Strin
 data class QuickConnectCode(val secret: String, val code: String)
 
 object Http {
-    /** For API calls: reading a big library can take a while. */
+    /** For API calls: reading a big library can take a while. Never silently downgrade HTTPS to HTTP. */
     val client: OkHttpClient = OkHttpClient.Builder()
+        .followSslRedirects(false)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .build()
@@ -62,14 +63,15 @@ object Http {
      * - Its own small connection pool, so it can be emptied after a drop without disturbing anything else.
      */
     val playback: OkHttpClient = OkHttpClient.Builder()
+        .followSslRedirects(false)
         .protocols(listOf(Protocol.HTTP_1_1))
         .connectionPool(ConnectionPool(2, 1, TimeUnit.MINUTES))
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
     /** For server transcodes: the first segment of a big file can take a while to be made. */
-    val transcode: OkHttpClient = playback.newBuilder().readTimeout(60, TimeUnit.SECONDS).build()
+    val transcode: OkHttpClient = playback.newBuilder().readTimeout(45, TimeUnit.SECONDS).build()
 
     /** A quick "are you there?" that shouldn't hang around for an answer. */
     val probe: OkHttpClient = playback.newBuilder()
@@ -122,7 +124,7 @@ class JellyfinClient(baseUrl: String, private val deviceId: String, private val 
     companion object {
         private const val PAGE = 500
         const val CLIENT = "Flipside"
-        const val VERSION = "1.6"
+        const val VERSION = "2.0"
         private val JSON_TYPE = "application/json".toMediaType()
 
         /** Far more than any real answer; stops a broken or hostile server from filling the TV's memory. */
@@ -145,9 +147,13 @@ class JellyfinClient(baseUrl: String, private val deviceId: String, private val 
             throw first!!
         }
 
+        private fun cleanHeaderValue(s: String): String =
+            s.filter { !it.isISOControl() && it != '"' && it != '\\' }
+
         fun authHeader(deviceId: String, token: String?): String = buildString {
-            append("MediaBrowser Client=\"$CLIENT\", Device=\"Android TV\", DeviceId=\"$deviceId\", Version=\"$VERSION\"")
-            if (!token.isNullOrBlank()) append(", Token=\"$token\"")
+            append("MediaBrowser Client=\"$CLIENT\", Device=\"Android TV\", DeviceId=\"${cleanHeaderValue(deviceId)}\", Version=\"$VERSION\"")
+            val cleanToken = token?.let(::cleanHeaderValue)
+            if (!cleanToken.isNullOrBlank()) append(", Token=\"$cleanToken\"")
         }
     }
 
@@ -159,7 +165,8 @@ class JellyfinClient(baseUrl: String, private val deviceId: String, private val 
         query: Map<String, String> = emptyMap(),
         body: JsonElement? = null,
     ): JsonElement? = withContext(Dispatchers.IO) {
-        val url = (base + path).toHttpUrl().newBuilder().apply {
+        val parsed = (base + path).toHttpUrlOrNull() ?: throw JellyfinException("That server address doesn't look right.")
+        val url = parsed.newBuilder().apply {
             query.forEach { (k, v) -> addQueryParameter(k, v) }
         }.build()
         val reqBody = when {
@@ -184,7 +191,9 @@ class JellyfinClient(baseUrl: String, private val deviceId: String, private val 
                     throw JellyfinException(msg, resp.code)
                 }
                 val final = resp.request.url
-                if (final.host == url.host && (final.scheme != url.scheme || final.port != url.port)) {
+                // Follow same-host upgrades (e.g. http → https) or port changes, but never downgrade https → http.
+                val downgraded = url.isHttps && !final.isHttps
+                if (!downgraded && final.host == url.host && (final.scheme != url.scheme || final.port != url.port)) {
                     movedTo = final.toString().substringBefore('?').removeSuffix(path)
                 }
                 val source = resp.body.source()
@@ -267,7 +276,7 @@ class JellyfinClient(baseUrl: String, private val deviceId: String, private val 
         val o = getUserScoped("/UserViews", "/Users/$userId/Views", emptyMap(), userId)
         val allowed = setOf("movies", "tvshows", "mixed", "homevideos", "musicvideos", "music", "")
         return o?.arr("Items").orEmpty().mapNotNull { el ->
-            val it = el.jsonObject
+            val it = el as? JsonObject ?: return@mapNotNull null
             val type = (it.str("CollectionType") ?: "").lowercase()
             if (type !in allowed) return@mapNotNull null
             Library(serverId, it.str("Id") ?: return@mapNotNull null, it.str("Name") ?: "Library", type.ifEmpty { "mixed" })
@@ -349,7 +358,7 @@ class JellyfinClient(baseUrl: String, private val deviceId: String, private val 
         val playlists = async {
             group(sets("Playlist", 200)) { id ->
                 runCatching {
-                    request("GET", "/Playlists/$id/Items", mapOf("userId" to userId))?.jsonObject?.arr("Items").orEmpty().mapNotNull { justId(it.jsonObject) }
+                    request("GET", "/Playlists/$id/Items", mapOf("userId" to userId))?.jsonObject?.arr("Items").orEmpty().mapNotNull { (it as? JsonObject)?.let(justId) }
                 }.getOrNull() ?: pages(userId, mapOf("ParentId" to id), justId)
             }
         }
@@ -412,7 +421,7 @@ class JellyfinClient(baseUrl: String, private val deviceId: String, private val 
                 val id = s.str("Id") ?: return@pages null
                 id to SeriesMeta(
                     genres = s.strings("Genres"),
-                    studios = s.arr("Studios").orEmpty().mapNotNull { it.jsonObject.str("Name") },
+                    studios = s.arr("Studios").orEmpty().mapNotNull { (it as? JsonObject)?.str("Name") },
                     actors = s.people("Actor").take(8),
                     rating = s.str("OfficialRating"),
                     year = s.int("ProductionYear"),
@@ -464,7 +473,7 @@ class JellyfinClient(baseUrl: String, private val deviceId: String, private val 
                 genres = o.strings("Genres").ifEmpty { meta?.genres.orEmpty() },
                 directors = if (isEpisode) emptyList() else o.people("Director"),
                 actors = (if (isEpisode) meta?.actors else null) ?: o.people("Actor").take(8),
-                studios = o.arr("Studios").orEmpty().mapNotNull { it.jsonObject.str("Name") }
+                studios = o.arr("Studios").orEmpty().mapNotNull { (it as? JsonObject)?.str("Name") }
                     .ifEmpty { meta?.studios.orEmpty() },
                 collections = (member.collections[id].orEmpty() + seriesId?.let { member.collections[it] }.orEmpty()).distinct(),
                 playlists = (member.playlists[id].orEmpty() + seriesId?.let { member.playlists[it] }.orEmpty()).distinct(),
@@ -586,8 +595,10 @@ object JellyfinDiscovery {
                     }
                     runCatching {
                         val o = AppJson.parseToJsonElement(String(packet.data, 0, packet.length)).jsonObject
-                        // Anything on the network can answer, so only take a plausible address and a short, printable name.
-                        val address = o.str("Address")?.toHttpUrlOrNull()?.toString()?.trimEnd('/') ?: return@runCatching
+                        // Anything on the network can answer: only trust private/LAN addresses (or the responding peer itself) and a short printable name.
+                        val parsed = o.str("Address")?.toHttpUrlOrNull() ?: return@runCatching
+                        if (!Address.isPrivate(parsed.host) && parsed.host != packet.address.hostAddress) return@runCatching
+                        val address = parsed.toString().trimEnd('/')
                         val id = o.str("Id") ?: address
                         val name = o.str("Name").orEmpty().filter { !it.isISOControl() }.take(40).ifBlank { "Jellyfin" }
                         if (found.size < 12) found[id] = DiscoveredServer(name, address, id)

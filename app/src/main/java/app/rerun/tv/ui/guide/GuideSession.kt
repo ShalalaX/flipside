@@ -154,7 +154,11 @@ class GuideSession(
      */
     private suspend fun syncMusic(video: List<Media>, have: List<String>) {
         try {
-            lineup = vm.findMusic(lineup)
+            val discovered = vm.findMusic(lineup)
+            if (discovered.libraries != lineup.libraries || discovered.librariesSeen != lineup.librariesSeen) {
+                // Merge only library fields so concurrent scene/fireMusic/favorite edits aren't overwritten.
+                lineup = lineup.copy(libraries = discovered.libraries, librariesSeen = discovered.librariesSeen)
+            }
             val music = lineup.libraries.filter(vm::isMusic)
             if (music.isEmpty()) return
             val unread = vm.unreadMusic(lineup)
@@ -222,18 +226,39 @@ class GuideSession(
         vm.updateLineup(lineup.id) { it.copy(fireCrackle = on) }
     }
 
+    /** Called when the activity returns from standby/background: refresh stale schedules and resume playback. */
+    fun onResume() {
+        val now = System.currentTimeMillis()
+        val active = sourceOf(tuner.state.value.channelIndex)
+        if (active != null && active.needsMore(now)) {
+            val activeIdx = schedules.indexOf(active)
+            scope.launch {
+                if (activeIdx >= 0) deal(listOf(activeIdx))
+                deal(channels.indices.toList())
+            }
+        }
+        tuner.resume()
+    }
+
     /** Makes sure these channels have at least a day of programs ahead, a few at a time so nothing stutters. */
     private suspend fun deal(indexes: List<Int>) {
         val now = System.currentTimeMillis()
-        for (some in indexes.chunked(8)) {
+        val targets = indexes.mapNotNull { schedules.getOrNull(it) }
+        val active = sourceOf(tuner.state.value.channelIndex)
+        for (some in targets.chunked(8)) {
+            var changed = false
             withContext(Dispatchers.Default) {
-                for (i in some) {
-                    schedules.getOrNull(i)?.ensure(now + 26 * 3_600_000L, keepFrom = now - 2 * 3_600_000L)
+                for (sched in some) {
+                    val before = sched.slots
+                    sched.ensure(now + 26 * 3_600_000L, keepFrom = now - 2 * 3_600_000L)
+                    if (sched.slots !== before) changed = true
                     yield()
                 }
             }
-            dealt++
-            tuner.refresh()
+            if (changed) {
+                dealt++
+                if (active == null || active in some) tuner.refresh()
+            }
         }
     }
 
@@ -259,7 +284,9 @@ class GuideSession(
     }
 
     fun cycleSleep() {
-        sleepChoice = sleepChoice.next()
+        var next = sleepChoice.next()
+        if (next == SleepChoice.END && tuner.state.value.slot == null) next = next.next()
+        sleepChoice = next
         sleepAt = when (sleepChoice) {
             SleepChoice.OFF -> null
             SleepChoice.END -> tuner.state.value.slot?.end

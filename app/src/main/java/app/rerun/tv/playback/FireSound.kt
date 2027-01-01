@@ -111,7 +111,21 @@ class FireSound {
         target = v
         if (v > 0 && !running) {
             running = true
-            thread(name = "fire", isDaemon = true) { runCatching { play() }; running = false }
+            thread(name = "fire", isDaemon = true) {
+                try {
+                    while (true) {
+                        runCatching { play() }
+                        synchronized(this@FireSound) {
+                            if (target <= 0f) {
+                                running = false
+                                return@thread
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    synchronized(this@FireSound) { running = false }
+                }
+            }
         }
     }
 

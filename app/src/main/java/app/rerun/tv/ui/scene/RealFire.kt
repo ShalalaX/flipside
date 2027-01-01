@@ -83,6 +83,10 @@ fun RealFire(volume: Float, onBroken: () -> Unit, modifier: Modifier = Modifier)
     LaunchedEffect(player) { snapshotFlow { loud.value }.collect { player.volume = it } }
     val glow by animateFloatAsState(if (lit) 1f else 0f, tween(800), label = "light")
     Box(modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(factory = { TextureView(it).also(player::setVideoTextureView) }, modifier = Modifier.fillMaxSize().graphicsLayer { alpha = glow })
+        AndroidView(
+            factory = { TextureView(it).also(player::setVideoTextureView) },
+            onRelease = { player.clearVideoTextureView(it) },
+            modifier = Modifier.fillMaxSize().graphicsLayer { alpha = glow },
+        )
     }
 }

@@ -8,8 +8,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 val AppJson = Json {
     ignoreUnknownKeys = true
@@ -31,8 +33,7 @@ class Store(context: Context) {
     /** One write at a time: two saves racing on the same file could leave it half-written. */
     private val writeLock = Mutex()
 
-    @Volatile
-    private var latest: AppData? = null
+    private val latest = AtomicReference<AppData?>(null)
 
     fun load(): AppData {
         val data = if (!stateFile.exists()) AppData() else {
@@ -52,21 +53,20 @@ class Store(context: Context) {
 
     private fun seal(d: AppData) = d.copy(
         servers = d.servers.map { it.copy(token = Secrets.seal(it.token)) },
-        settings = d.settings.copy(pin = d.settings.pin?.let(Secrets::seal)),
+        settings = d.settings.copy(pin = d.settings.pin?.let { if (Secrets.isHashedPin(it)) it else Secrets.hashPin(it) }),
     )
 
     private fun unseal(d: AppData) = d.copy(
         servers = d.servers.map { it.copy(token = Secrets.open(it.token)) },
-        settings = d.settings.copy(pin = d.settings.pin?.let(Secrets::open)),
+        settings = d.settings.copy(pin = d.settings.pin?.let { p -> if (Secrets.isHashedPin(p)) p else Secrets.open(p).ifEmpty { null } }),
     )
 
     /** Saves [data]. If several saves queue up, only the newest is written. */
     suspend fun save(data: AppData) {
-        latest = data
+        latest.set(data)
         withContext(Dispatchers.IO) {
             writeLock.withLock {
-                val snapshot = latest ?: return@withLock
-                latest = null
+                val snapshot = latest.getAndSet(null) ?: return@withLock
                 writeAtomic(stateFile) { it.write(AppJson.encodeToString(AppData.serializer(), seal(snapshot)).toByteArray()) }
             }
         }
@@ -109,11 +109,15 @@ class Store(context: Context) {
         for (d in listOf(cacheDir, oldCacheDir)) d.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
     }
 
-    /** Writes to a uniquely named temp file, then renames it over the target, so readers never see half a file. */
+    /** Writes to a uniquely named temp file, fsyncs it, then renames it over the target, so readers never see half a file. */
     private fun writeAtomic(target: File, write: (OutputStream) -> Unit) {
         val tmp = File.createTempFile(target.name, ".tmp", target.parentFile)
         try {
-            tmp.outputStream().use(write)
+            FileOutputStream(tmp).use { fos ->
+                write(fos)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
             if (!tmp.renameTo(target)) {
                 target.delete()
                 if (!tmp.renameTo(target)) error("Couldn't save ${target.name}")

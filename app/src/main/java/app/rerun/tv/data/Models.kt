@@ -303,7 +303,7 @@ data class Lineup(
     // Schedule
     val marathonMode: MarathonMode = MarathonMode.OFF,
     /** Programs start on multiples of this many minutes. 0 = back to back. */
-    val slotMinutes: Int = 15,
+    val slotMinutes: Int = 0,
     /** Fill the time between programs with short items (under 5 minutes) from the lineup. */
     val fillGaps: Boolean = true,
     val splitMoviesAndTv: Boolean = false,
